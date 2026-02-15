@@ -6,6 +6,7 @@ import {
   type Modal,
 } from "@buape/carbon";
 import type { GatewayPlugin } from "@buape/carbon/gateway";
+import { VoicePlugin } from "@buape/carbon/voice";
 import { Routes } from "discord-api-types/v10";
 import { resolveTextChunkLimit } from "../../auto-reply/chunk.js";
 import { listNativeCommandSpecsForConfig } from "../../auto-reply/commands-registry.js";
@@ -511,7 +512,7 @@ export async function monitorDiscordProvider(opts: MonitorDiscordOpts = {}) {
       components,
       modals,
     },
-    [createDiscordGatewayPlugin({ discordConfig: discordCfg, runtime })],
+    [createDiscordGatewayPlugin({ discordConfig: discordCfg, runtime }), new VoicePlugin()],
   );
 
   await deployDiscordCommands({ client, runtime, enabled: nativeEnabled });

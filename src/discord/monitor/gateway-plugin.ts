@@ -21,6 +21,8 @@ export function resolveDiscordGatewayIntents(
   if (intentsConfig?.guildMembers) {
     intents |= GatewayIntents.GuildMembers;
   }
+  // GuildVoiceStates (1 << 7) is required for voice channel support
+  intents |= 1 << 7;
   return intents;
 }
 

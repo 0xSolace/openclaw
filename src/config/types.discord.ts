@@ -213,7 +213,25 @@ export type DiscordAccountConfig = {
   activityType?: 0 | 1 | 2 | 3 | 4 | 5;
   /** Streaming URL (Twitch/YouTube). Required when activityType=1. */
   activityUrl?: string;
+  /** Voice channel support configuration. */
+  voice?: DiscordVoiceConfig;
 };
+
+/** Configuration for Discord voice channel support. */
+export interface DiscordVoiceConfig {
+  /** Enable voice channel support. Default: false. */
+  enabled: boolean;
+  /** Automatically join a voice channel on startup. */
+  autoJoin?: boolean;
+  /** Default voice channel ID to join. */
+  channelId?: string;
+  /** STT model to use (e.g. "whisper-1"). Default: "whisper-1". */
+  sttModel?: string;
+  /** TTS voice to use. Default: Edge TTS default. */
+  ttsVoice?: string;
+  /** Language hint for STT (ISO 639-1). */
+  language?: string;
+}
 
 export type DiscordConfig = {
   /** Optional per-account Discord configuration (multi-account). */
