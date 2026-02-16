@@ -3,21 +3,36 @@
  *
  * Coordinates the full voice flow:
  *   speakingStart → AudioMonitor recording
- *   speakingEnd   → buffer → transcription (TODO: WP4)
- *   transcription  → inbound message to session pipeline (TODO: WP4)
- *   agent response → TTS playback (TODO: WP4)
+ *   speakingEnd   → buffer → transcription
+ *   transcription  → inbound message to session pipeline
+ *   agent response → TTS playback
  */
 
+import type { VoiceConnection } from "@discordjs/voice";
+import type { MsgContext } from "../../auto-reply/templating.js";
+import type { ReplyPayload } from "../../auto-reply/types.js";
+import type { OpenClawConfig } from "../../config/config.js";
 import type { DiscordVoiceConfig } from "../../config/types.discord.js";
 import type { SubsystemLogger } from "../../logging/subsystem.js";
+import type { RuntimeEnv } from "../../runtime.js";
+import { dispatchInboundMessage } from "../../auto-reply/dispatch.js";
+import { formatInboundEnvelope, resolveEnvelopeFormatOptions } from "../../auto-reply/envelope.js";
+import { finalizeInboundContext } from "../../auto-reply/reply/inbound-context.js";
+import { createReplyDispatcher } from "../../auto-reply/reply/reply-dispatcher.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
+import { buildAgentSessionKey } from "../../routing/resolve-route.js";
 import { AudioMonitor } from "./audio.js";
 import { VoiceManager, type VoiceManagerOptions } from "./manager.js";
+import { VoicePlayback } from "./playback.js";
+import { VoiceTranscriber, type TranscriptionEvent } from "./transcribe.js";
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
 /** Maximum audio buffer size per user (10 MB). */
 const MAX_AUDIO_BUFFER = 10 * 1024 * 1024;
+
+/** Default agent ID when not configured. */
+const DEFAULT_AGENT_ID = "main";
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -26,11 +41,25 @@ export interface VoiceOrchestratorOptions {
   voiceConfig: DiscordVoiceConfig;
   /** Options forwarded to VoiceManager construction. */
   managerOptions: VoiceManagerOptions;
+  /** OpenClaw config for dispatch pipeline. */
+  cfg: OpenClawConfig;
+  /** Runtime environment. */
+  runtime: RuntimeEnv;
+  /** Discord account ID. */
+  accountId: string;
+  /** Bot user ID. */
+  botUserId?: string;
+  /** Agent ID for session routing. */
+  agentId?: string;
 }
 
 interface GuildVoiceState {
   /** The VoiceManager instance for this guild. */
   manager: VoiceManager;
+  /** The VoiceTranscriber instance. */
+  transcriber: VoiceTranscriber;
+  /** The VoicePlayback instance. */
+  playback: VoicePlayback;
   /** Active AudioMonitors keyed by userId. */
   monitors: Map<string, AudioMonitor>;
   /** The channel ID the bot is connected to. */
@@ -43,6 +72,11 @@ export class VoiceOrchestrator {
   private readonly log: SubsystemLogger;
   private readonly voiceConfig: DiscordVoiceConfig;
   private readonly managerOptions: VoiceManagerOptions;
+  private readonly cfg: OpenClawConfig;
+  private readonly runtime: RuntimeEnv;
+  private readonly accountId: string;
+  private readonly botUserId: string | undefined;
+  private readonly agentId: string;
 
   /** Per-guild voice state. */
   private readonly guilds = new Map<string, GuildVoiceState>();
@@ -51,15 +85,17 @@ export class VoiceOrchestrator {
     this.log = createSubsystemLogger("discord:voice:orchestrator");
     this.voiceConfig = opts.voiceConfig;
     this.managerOptions = opts.managerOptions;
+    this.cfg = opts.cfg;
+    this.runtime = opts.runtime;
+    this.accountId = opts.accountId;
+    this.botUserId = opts.botUserId;
+    this.agentId = opts.agentId ?? DEFAULT_AGENT_ID;
   }
 
   // ── Lifecycle ────────────────────────────────────────────────────────────
 
   /**
    * Initialize voice for a guild.
-   *
-   * Creates a VoiceManager, wires speaking events to AudioMonitors,
-   * and joins the specified (or configured default) channel.
    */
   async start(guildId: string, channelId?: string): Promise<void> {
     if (!this.voiceConfig.enabled) {
@@ -74,25 +110,46 @@ export class VoiceOrchestrator {
     }
 
     const manager = new VoiceManager(this.managerOptions);
+
+    const transcriber = new VoiceTranscriber({
+      apiKey: process.env.OPENAI_API_KEY,
+      language: this.voiceConfig.language,
+    });
+
+    const playback = new VoicePlayback({
+      voice: this.voiceConfig.ttsVoice,
+    });
+
     const state: GuildVoiceState = {
       manager,
+      transcriber,
+      playback,
       monitors: new Map(),
       channelId: channelId ?? this.voiceConfig.channelId,
     };
 
     this.guilds.set(guildId, state);
 
+    // ── Wire transcription events → session pipeline ─────────────────────
+
+    transcriber.on("transcription", (event: TranscriptionEvent) => {
+      this.handleTranscription(guildId, event.userId, event.text).catch((err) => {
+        this.log.error(
+          `Transcription dispatch failed for ${event.userId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
+    });
+
     // ── Wire speaking events ─────────────────────────────────────────────
 
     manager.on("speakingStart", (userId: string) => {
       this.log.debug(`[${guildId}] Speaking started: ${userId}`);
-      // AudioMonitor creation happens in "userStream" since we need the decoded stream
+      transcriber.handleSpeakingStart(userId);
     });
 
     manager.on("speakingEnd", (userId: string) => {
       this.log.debug(`[${guildId}] Speaking ended: ${userId}`);
-      // The AudioMonitor's internal "speakingStopped" event handles buffer collection.
-      // The actual handoff to transcription happens in the onData callback below.
+      transcriber.handleSpeakingEnd(userId);
     });
 
     manager.on("userStream", (userId: string, decodedStream: NodeJS.ReadableStream) => {
@@ -109,9 +166,10 @@ export class VoiceOrchestrator {
         {
           onStart: () => {
             this.log.debug(`[${guildId}] AudioMonitor: speech start for ${userId}`);
+            transcriber.handleSpeakingStart(userId);
           },
           onData: (pcmBuffer: Buffer) => {
-            this.handleSpeechBuffer(guildId, userId, pcmBuffer);
+            transcriber.handleAudioData(userId, pcmBuffer);
           },
         },
       );
@@ -139,7 +197,7 @@ export class VoiceOrchestrator {
   }
 
   /**
-   * Tear down voice for a guild — leave channel, destroy monitors, cleanup manager.
+   * Tear down voice for a guild.
    */
   stop(guildId: string): void {
     const state = this.guilds.get(guildId);
@@ -155,6 +213,10 @@ export class VoiceOrchestrator {
     }
     state.monitors.clear();
 
+    // Destroy transcriber and playback
+    state.transcriber.destroy();
+    state.playback.stop();
+
     // Destroy the voice manager (leaves channel + cleans up connections)
     state.manager.destroy();
 
@@ -163,8 +225,7 @@ export class VoiceOrchestrator {
   }
 
   /**
-   * Auto-join logic for startup. If `voice.autoJoin` is true and a
-   * `voice.channelId` is configured, join that channel automatically.
+   * Auto-join logic for startup.
    */
   async autoJoin(guildId: string): Promise<void> {
     if (!this.voiceConfig.enabled) {
@@ -184,79 +245,143 @@ export class VoiceOrchestrator {
     await this.start(guildId, channelId);
   }
 
-  // ── Pipeline Handlers ────────────────────────────────────────────────────
+  // ── Pipeline ─────────────────────────────────────────────────────────────
 
   /**
-   * Handle a completed speech buffer from a user.
-   *
-   * This is where the audio buffer gets handed off to the transcription
-   * pipeline, and eventually the transcription result gets injected as an
-   * inbound message to the OpenClaw session.
+   * Handle a transcription result — inject into OpenClaw session pipeline
+   * and play back the agent's response via TTS.
    */
-  private handleSpeechBuffer(guildId: string, userId: string, pcmBuffer: Buffer): void {
-    if (pcmBuffer.length === 0) {
-      this.log.debug(`[${guildId}] Empty speech buffer from ${userId}, skipping`);
+  private async handleTranscription(guildId: string, userId: string, text: string): Promise<void> {
+    const state = this.guilds.get(guildId);
+    if (!state) {
       return;
     }
 
-    const durationMs = Math.round((pcmBuffer.length / (48000 * 2)) * 1000); // 48kHz, 16-bit mono
-    this.log.info(
-      `[${guildId}] Speech buffer from ${userId}: ${pcmBuffer.length} bytes (~${durationMs}ms)`,
-    );
+    this.log.info(`[${guildId}] Transcription from ${userId}: "${text}"`);
 
-    // TODO (WP4): Hand pcmBuffer to transcription pipeline
-    // const wav = convertPcmToWav(pcmBuffer, 48000);
-    // const transcription = await transcribe(wav, { model: this.voiceConfig.sttModel });
-    // this.handleTranscription(guildId, userId, transcription);
+    // Skip bot's own audio or empty transcriptions
+    if (userId === this.botUserId) {
+      return;
+    }
+    if (!text.trim()) {
+      return;
+    }
+
+    // Build inbound context for the session pipeline
+    const channelId = state.channelId ?? "unknown";
+    const fromLabel = `Discord Voice #${channelId}`;
+    const envelopeOptions = resolveEnvelopeFormatOptions(this.cfg);
+
+    const combinedBody = formatInboundEnvelope({
+      channel: "Discord Voice",
+      from: fromLabel,
+      body: text,
+      timestamp: Date.now(),
+      chatType: "channel",
+      senderLabel: userId,
+      envelope: envelopeOptions,
+    });
+
+    const sessionKey = buildAgentSessionKey({
+      agentId: this.agentId,
+      channel: "discord",
+      accountId: this.accountId,
+      peer: { kind: "channel", id: channelId },
+    });
+
+    const ctx: MsgContext = {
+      Body: combinedBody,
+      BodyForAgent: text,
+      RawBody: text,
+      CommandBody: text,
+      From: `discord:voice:${userId}`,
+      To: `channel:${channelId}`,
+      SessionKey: sessionKey,
+      AccountId: this.accountId,
+      ChatType: "channel",
+      ConversationLabel: fromLabel,
+      SenderName: userId,
+      SenderId: userId,
+      Provider: "discord",
+      Surface: "discord",
+      WasMentioned: true, // Voice is always directed at the bot
+      Timestamp: Date.now(),
+      OriginatingChannel: "discord",
+      OriginatingTo: `channel:${channelId}`,
+    };
+
+    const finalized = finalizeInboundContext(ctx);
+
+    // Collect agent reply text for TTS
+    const replyTexts: string[] = [];
+
+    const dispatcher = createReplyDispatcher({
+      deliver: async (payload: ReplyPayload) => {
+        if (payload.text?.trim()) {
+          replyTexts.push(payload.text.trim());
+        }
+      },
+      onError: (err, info) => {
+        this.log.error(`Voice reply dispatch error (${info.kind}): ${String(err)}`);
+      },
+    });
+
+    try {
+      await dispatchInboundMessage({
+        ctx: finalized,
+        cfg: this.cfg,
+        dispatcher,
+      });
+    } catch (err) {
+      this.log.error(
+        `Failed to dispatch voice message: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return;
+    }
+
+    // Play back the agent response via TTS
+    if (replyTexts.length > 0) {
+      const fullResponse = replyTexts.join(" ");
+      this.log.info(`[${guildId}] Agent response for TTS: "${fullResponse.slice(0, 100)}..."`);
+      await this.playResponse(guildId, fullResponse);
+    }
   }
 
   /**
-   * Handle a transcription result from a user's speech.
-   *
-   * Injects the transcribed text as an inbound message to the OpenClaw
-   * session pipeline, as if the user had typed it.
+   * Play an agent response through the voice channel via TTS.
    */
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  private handleTranscription(_guildId: string, _userId: string, _text: string): void {
-    // TODO (WP4): Inject transcription as inbound message to session pipeline
-    // - Resolve user identity (Discord userId → sender info)
-    // - Build inbound context similar to how monitor.ts builds it for text messages
-    // - Dispatch through the reply pipeline
-    // - On agent response, call handleAgentResponse() to TTS + play back
-    this.log.debug(`[${_guildId}] Transcription from ${_userId}: "${_text}"`);
-  }
+  private async playResponse(guildId: string, text: string): Promise<void> {
+    const state = this.guilds.get(guildId);
+    if (!state) {
+      return;
+    }
 
-  /**
-   * Handle an agent response that should be played back via TTS.
-   */
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  private handleAgentResponse(_guildId: string, _text: string): void {
-    // TODO (WP4): TTS playback through voice connection
-    // const audioStream = await ttsGenerate(text, { model: this.voiceConfig.ttsModel });
-    // const connection = state.manager.getConnection(guildId);
-    // if (connection) playAudioStream(connection, audioStream);
-    this.log.debug(`[${_guildId}] Agent response for TTS: "${_text}"`);
+    const connection = state.manager.getConnection(guildId);
+    if (!connection) {
+      this.log.warn(`[${guildId}] No voice connection for TTS playback`);
+      return;
+    }
+
+    try {
+      await state.playback.play(text, connection);
+      this.log.debug(`[${guildId}] TTS playback complete`);
+    } catch (err) {
+      this.log.error(
+        `[${guildId}] TTS playback failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   // ── Accessors ────────────────────────────────────────────────────────────
 
-  /**
-   * Get the VoiceManager for a specific guild (if active).
-   */
   getManager(guildId: string): VoiceManager | undefined {
     return this.guilds.get(guildId)?.manager;
   }
 
-  /**
-   * Check if voice is active for a guild.
-   */
   isActive(guildId: string): boolean {
     return this.guilds.has(guildId);
   }
 
-  /**
-   * Destroy all guild voice states. Call on shutdown.
-   */
   destroy(): void {
     for (const guildId of Array.from(this.guilds.keys())) {
       this.stop(guildId);

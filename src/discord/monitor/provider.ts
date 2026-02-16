@@ -39,6 +39,8 @@ import { fetchDiscordApplicationId } from "../probe.js";
 import { resolveDiscordChannelAllowlist } from "../resolve-channels.js";
 import { resolveDiscordUserAllowlist } from "../resolve-users.js";
 import { normalizeDiscordToken } from "../token.js";
+import { createVoiceCommands, setOrchestrator } from "../voice/commands.js";
+import { VoiceOrchestrator } from "../voice/orchestrator.js";
 import {
   createAgentComponentButton,
   createAgentSelectMenu,
@@ -430,6 +432,11 @@ export async function monitorDiscordProvider(opts: MonitorDiscordOpts = {}) {
     }),
   );
 
+  // Add voice commands if voice is enabled
+  if (discordCfg.voice?.enabled) {
+    commands.push(...createVoiceCommands());
+  }
+
   // Initialize exec approvals handler if enabled
   const execApprovalsConfig = discordCfg.execApprovals ?? {};
   const execApprovalsHandler = execApprovalsConfig.enabled
@@ -534,6 +541,46 @@ export async function monitorDiscordProvider(opts: MonitorDiscordOpts = {}) {
     botUserId = botUser?.id;
   } catch (err) {
     runtime.error?.(danger(`discord: failed to fetch bot identity: ${String(err)}`));
+  }
+
+  // ── Voice setup ─────────────────────────────────────────────────────────
+  let voiceOrchestrator: VoiceOrchestrator | undefined;
+  if (discordCfg.voice?.enabled && botUserId) {
+    const voicePlugin = client.getPlugin<import("@buape/carbon/voice").VoicePlugin>("voice");
+    if (voicePlugin) {
+      voiceOrchestrator = new VoiceOrchestrator({
+        voiceConfig: discordCfg.voice,
+        managerOptions: {
+          voicePlugin,
+          botUserId,
+          logger: createSubsystemLogger("discord:voice:manager"),
+        },
+        cfg,
+        runtime,
+        accountId: account.accountId,
+        botUserId,
+      });
+
+      // Inject into slash commands
+      setOrchestrator(voiceOrchestrator);
+
+      // Auto-join configured guilds
+      if (guildEntries) {
+        for (const guildId of Object.keys(guildEntries)) {
+          voiceOrchestrator.autoJoin(guildId).catch((err) => {
+            runtime.error?.(
+              danger(
+                `discord: voice auto-join failed for guild ${guildId}: ${err instanceof Error ? err.message : String(err)}`,
+              ),
+            );
+          });
+        }
+      }
+
+      runtime.log?.("discord: voice orchestrator initialized");
+    } else {
+      runtime.error?.(danger("discord: voice enabled but VoicePlugin not found on client"));
+    }
   }
 
   const messageHandler = createDiscordMessageHandler({
@@ -673,6 +720,9 @@ export async function monitorDiscordProvider(opts: MonitorDiscordOpts = {}) {
     abortSignal?.removeEventListener("abort", onAbort);
     if (execApprovalsHandler) {
       await execApprovalsHandler.stop();
+    }
+    if (voiceOrchestrator) {
+      voiceOrchestrator.destroy();
     }
   }
 }
