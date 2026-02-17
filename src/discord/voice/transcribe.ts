@@ -1,7 +1,7 @@
 /**
  * Voice transcription — converts PCM audio from AudioMonitor to text via OpenAI Whisper.
  *
- * Collects audio buffers per-user, debounces on silence (1.5s), converts to WAV,
+ * Collects audio buffers per-user, debounces on silence, converts to WAV,
  * and sends to Whisper API for speech-to-text.
  */
 
@@ -24,7 +24,7 @@ export interface TranscriptionEvent {
 export interface VoiceTranscriberOptions {
   /** OpenAI API key. Defaults to process.env.OPENAI_API_KEY. */
   apiKey?: string;
-  /** Silence duration in ms before triggering transcription. Default 1500. */
+  /** Silence duration in ms before triggering transcription. Default 800. */
   silenceThresholdMs?: number;
   /** Sample rate of incoming PCM audio. Default 48000 (Discord standard). */
   sampleRate?: number;
@@ -77,7 +77,7 @@ export class VoiceTranscriber extends EventEmitter {
     }
 
     this.apiKey = key;
-    this.silenceThresholdMs = options.silenceThresholdMs ?? 1500;
+    this.silenceThresholdMs = options.silenceThresholdMs ?? 800;
     this.sampleRate = options.sampleRate ?? 48_000;
     this.minAudioDurationMs = options.minAudioDurationMs ?? 500;
     this.language = options.language;

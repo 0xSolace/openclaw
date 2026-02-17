@@ -66,6 +66,7 @@ export class VoicePlayback {
 
   /**
    * Convert text to speech and play it through the voice connection.
+   * Prefers streaming TTS to avoid file I/O; falls back to file-based on failure.
    *
    * @param text The text to speak.
    * @param connection The Discord voice connection to play audio through.
@@ -86,24 +87,32 @@ export class VoicePlayback {
 
     log.info(`Starting TTS playback: "${text.slice(0, 80)}${text.length > 80 ? "..." : ""}"`);
 
-    let audioPath: string | null = null;
-
     try {
-      // Generate audio via Edge TTS
-      audioPath = await this.generateTtsAudio(text);
-      if (!audioPath) {
-        log.warn("TTS generation failed, skipping playback");
-        return;
-      }
-
-      // Play the audio file
-      await this.playAudioFile(audioPath, connection);
+      // Prefer streaming TTS to avoid temp file I/O.
+      await this.playStreaming(text, connection);
     } catch (error) {
-      log.error(`Playback error: ${error instanceof Error ? error.message : String(error)}`);
-    } finally {
-      // Clean up temp file
-      if (audioPath) {
-        this.cleanupTempFile(audioPath);
+      log.warn(
+        `Streaming playback failed, falling back to file playback: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+
+      let audioPath: string | null = null;
+      try {
+        audioPath = await this.generateTtsAudio(text);
+        if (!audioPath) {
+          log.warn("TTS generation failed, skipping playback");
+          return;
+        }
+        await this.playAudioFile(audioPath, connection);
+      } catch (fallbackError) {
+        log.error(
+          `Playback error: ${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`,
+        );
+      } finally {
+        if (audioPath) {
+          this.cleanupTempFile(audioPath);
+        }
       }
     }
   }
@@ -134,6 +143,29 @@ export class VoicePlayback {
     } catch (error) {
       log.error(`Buffer playback error: ${error instanceof Error ? error.message : String(error)}`);
     }
+  }
+
+  /**
+   * Stream TTS audio directly into Discord playback without writing temp files.
+   */
+  async playStreaming(text: string, connection: VoiceConnection): Promise<void> {
+    const tts = new EdgeTTS({
+      voice: this.voice,
+      rate: this.rate,
+      pitch: this.pitch,
+      volume: this.volume,
+    });
+
+    const maybeStreamingTts = tts as EdgeTTS & {
+      toStream?: (input: string) => Promise<{ audio: Readable }>;
+    };
+
+    if (typeof maybeStreamingTts.toStream !== "function") {
+      throw new Error("node-edge-tts streaming API (toStream) is not available");
+    }
+
+    const { audio } = await maybeStreamingTts.toStream(text);
+    await this.playAudioStream(audio, connection);
   }
 
   /**
@@ -226,15 +258,16 @@ export class VoicePlayback {
    */
   private async playAudioFile(audioPath: string, connection: VoiceConnection): Promise<void> {
     const stream = createReadStream(audioPath);
-    await this.playAudioStream(stream, connection);
+    await this.playAudioStream(stream, connection, () => stream.destroy());
   }
 
   /**
    * Play an audio stream through the voice connection using @discordjs/voice.
    */
   private async playAudioStream(
-    stream: NodeJS.ReadableStream,
+    stream: Readable | NodeJS.ReadableStream,
     connection: VoiceConnection,
+    onCleanup?: () => void,
   ): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       try {
@@ -249,7 +282,7 @@ export class VoicePlayback {
           });
         }
 
-        // Create audio resource from the file
+        // Create audio resource from the provided stream
         const resource = createAudioResource(stream, {
           inlineVolume: false,
         });
@@ -286,8 +319,11 @@ export class VoicePlayback {
             subscription.unsubscribe();
           }
 
-          // Destroy the read stream
-          stream.destroy();
+          if (onCleanup) {
+            onCleanup();
+          } else if ("destroy" in stream && typeof stream.destroy === "function") {
+            stream.destroy();
+          }
         };
 
         this.player.on("stateChange", onStateChange);
