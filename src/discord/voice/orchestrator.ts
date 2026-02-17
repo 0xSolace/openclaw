@@ -8,7 +8,6 @@
  *   agent response → TTS playback
  */
 
-import type { VoiceConnection } from "@discordjs/voice";
 import type { MsgContext } from "../../auto-reply/templating.js";
 import type { ReplyPayload } from "../../auto-reply/types.js";
 import type { OpenClawConfig } from "../../config/config.js";
@@ -22,6 +21,7 @@ import { createReplyDispatcher } from "../../auto-reply/reply/reply-dispatcher.j
 import { createSubsystemLogger } from "../../logging/subsystem.js";
 import { buildAgentSessionKey } from "../../routing/resolve-route.js";
 import { AudioMonitor } from "./audio.js";
+import { FillerManager } from "./fillers.js";
 import { VoiceManager, type VoiceManagerOptions } from "./manager.js";
 import { VoicePlayback } from "./playback.js";
 import { VoiceTranscriber, type TranscriptionEvent } from "./transcribe.js";
@@ -60,6 +60,8 @@ interface GuildVoiceState {
   transcriber: VoiceTranscriber;
   /** The VoicePlayback instance. */
   playback: VoicePlayback;
+  /** The FillerManager instance. */
+  fillers: FillerManager;
   /** Active AudioMonitors keyed by userId. */
   monitors: Map<string, AudioMonitor>;
   /** The channel ID the bot is connected to. */
@@ -119,16 +121,26 @@ export class VoiceOrchestrator {
     const playback = new VoicePlayback({
       voice: this.voiceConfig.ttsVoice,
     });
+    const fillers = new FillerManager({
+      voice: this.voiceConfig.ttsVoice,
+    });
 
     const state: GuildVoiceState = {
       manager,
       transcriber,
       playback,
+      fillers,
       monitors: new Map(),
       channelId: channelId ?? this.voiceConfig.channelId,
     };
 
     this.guilds.set(guildId, state);
+
+    void fillers.warmup().catch((err) => {
+      this.log.warn(
+        `[${guildId}] Filler warmup failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
 
     // ── Wire transcription events → session pipeline ─────────────────────
 
@@ -267,6 +279,17 @@ export class VoiceOrchestrator {
       return;
     }
 
+    // Start filler playback immediately while the LLM pipeline runs.
+    const connection = state.manager.getConnection(guildId);
+    const fillerClip = state.fillers.selectFiller(text);
+    if (connection && fillerClip) {
+      void state.playback.playBuffer(fillerClip, connection).catch((err) => {
+        this.log.debug(
+          `[${guildId}] Filler playback ended with error: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
+    }
+
     // Build inbound context for the session pipeline
     const channelId = state.channelId ?? "unknown";
     const fromLabel = `Discord Voice #${channelId}`;
@@ -333,11 +356,14 @@ export class VoiceOrchestrator {
         dispatcher,
       });
     } catch (err) {
+      state.playback.stop();
       this.log.error(
         `Failed to dispatch voice message: ${err instanceof Error ? err.message : String(err)}`,
       );
       return;
     }
+
+    state.playback.stop();
 
     // Play back the agent response via TTS
     if (replyTexts.length > 0) {

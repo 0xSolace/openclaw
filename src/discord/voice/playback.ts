@@ -17,6 +17,7 @@ import { createReadStream } from "node:fs";
 import { unlink, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
 
 const log = createSubsystemLogger("discord:voice:playback");
@@ -104,6 +105,34 @@ export class VoicePlayback {
       if (audioPath) {
         this.cleanupTempFile(audioPath);
       }
+    }
+  }
+
+  /**
+   * Play a pre-generated audio buffer through the voice connection.
+   *
+   * @param buffer Audio bytes (mp3) to play.
+   * @param connection The Discord voice connection to play audio through.
+   * @returns Promise that resolves when playback finishes or is interrupted.
+   */
+  async playBuffer(buffer: Buffer, connection: VoiceConnection): Promise<void> {
+    if (this.destroyed) {
+      return;
+    }
+
+    // Stop any current playback
+    this.stop();
+
+    if (buffer.length === 0) {
+      log.debug("Empty buffer, skipping playback");
+      return;
+    }
+
+    try {
+      const stream = Readable.from(buffer);
+      await this.playAudioStream(stream, connection);
+    } catch (error) {
+      log.error(`Buffer playback error: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
@@ -196,6 +225,17 @@ export class VoicePlayback {
    * Play an audio file through the voice connection using @discordjs/voice.
    */
   private async playAudioFile(audioPath: string, connection: VoiceConnection): Promise<void> {
+    const stream = createReadStream(audioPath);
+    await this.playAudioStream(stream, connection);
+  }
+
+  /**
+   * Play an audio stream through the voice connection using @discordjs/voice.
+   */
+  private async playAudioStream(
+    stream: NodeJS.ReadableStream,
+    connection: VoiceConnection,
+  ): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       try {
         // Create or reuse audio player
@@ -210,7 +250,6 @@ export class VoicePlayback {
         }
 
         // Create audio resource from the file
-        const stream = createReadStream(audioPath);
         const resource = createAudioResource(stream, {
           inlineVolume: false,
         });
