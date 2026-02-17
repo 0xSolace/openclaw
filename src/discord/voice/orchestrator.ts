@@ -24,6 +24,7 @@ import { AudioMonitor } from "./audio.js";
 import { FillerManager } from "./fillers.js";
 import { VoiceManager, type VoiceManagerOptions } from "./manager.js";
 import { VoicePlayback } from "./playback.js";
+import { cleanForVoice } from "./text-cleanup.js";
 import { VoiceTranscriber, type TranscriptionEvent } from "./transcribe.js";
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -311,10 +312,13 @@ export class VoiceOrchestrator {
       accountId: this.accountId,
       peer: { kind: "channel", id: channelId },
     });
+    const voiceBodyForAgent =
+      "[Voice channel — respond conversationally in 1-3 sentences. No emojis, no markdown, no code blocks, no URLs. Speak naturally.]\n\n" +
+      `User said: ${text}`;
 
     const ctx: MsgContext = {
       Body: combinedBody,
-      BodyForAgent: text,
+      BodyForAgent: voiceBodyForAgent,
       RawBody: text,
       CommandBody: text,
       From: `discord:voice:${userId}`,
@@ -326,7 +330,7 @@ export class VoiceOrchestrator {
       SenderName: userId,
       SenderId: userId,
       Provider: "discord",
-      Surface: "discord",
+      Surface: "discord-voice",
       WasMentioned: true, // Voice is always directed at the bot
       Timestamp: Date.now(),
       OriginatingChannel: "discord",
@@ -368,8 +372,13 @@ export class VoiceOrchestrator {
     // Play back the agent response via TTS
     if (replyTexts.length > 0) {
       const fullResponse = replyTexts.join(" ");
-      this.log.info(`[${guildId}] Agent response for TTS: "${fullResponse.slice(0, 100)}..."`);
-      await this.playResponse(guildId, fullResponse);
+      const cleanedResponse = cleanForVoice(fullResponse);
+      if (!cleanedResponse) {
+        this.log.debug(`[${guildId}] Agent response was empty after voice cleanup, skipping TTS`);
+        return;
+      }
+      this.log.info(`[${guildId}] Agent response for TTS: "${cleanedResponse.slice(0, 100)}..."`);
+      await this.playResponse(guildId, cleanedResponse);
     }
   }
 
