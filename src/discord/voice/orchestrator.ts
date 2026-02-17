@@ -4,8 +4,8 @@
  * Coordinates the full voice flow:
  *   speakingStart → AudioMonitor recording
  *   speakingEnd   → buffer → transcription
- *   transcription  → inbound message to session pipeline
- *   agent response → TTS playback
+ *   transcription  → filler phrase (immediate) + inbound message to session pipeline
+ *   agent response → sentence-level streaming TTS playback (with text cleanup)
  */
 
 import type { MsgContext } from "../../auto-reply/templating.js";
@@ -24,6 +24,7 @@ import { AudioMonitor } from "./audio.js";
 import { FillerManager } from "./fillers.js";
 import { VoiceManager, type VoiceManagerOptions } from "./manager.js";
 import { VoicePlayback } from "./playback.js";
+import { SentenceStreamer } from "./sentence-streamer.js";
 import { cleanForVoice } from "./text-cleanup.js";
 import { VoiceTranscriber, type TranscriptionEvent } from "./transcribe.js";
 
@@ -34,6 +35,10 @@ const MAX_AUDIO_BUFFER = 10 * 1024 * 1024;
 
 /** Default agent ID when not configured. */
 const DEFAULT_AGENT_ID = "main";
+
+/** Voice-specific system prompt injected into BodyForAgent. */
+const VOICE_SYSTEM_HINT =
+  "[Voice channel — respond conversationally in 1-3 sentences. No emojis, no markdown, no code blocks, no URLs. Speak naturally.]";
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -122,6 +127,7 @@ export class VoiceOrchestrator {
     const playback = new VoicePlayback({
       voice: this.voiceConfig.ttsVoice,
     });
+
     const fillers = new FillerManager({
       voice: this.voiceConfig.ttsVoice,
     });
@@ -137,6 +143,7 @@ export class VoiceOrchestrator {
 
     this.guilds.set(guildId, state);
 
+    // Pre-generate filler clips (fire and forget — don't block channel join)
     void fillers.warmup().catch((err) => {
       this.log.warn(
         `[${guildId}] Filler warmup failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -157,6 +164,7 @@ export class VoiceOrchestrator {
 
     manager.on("speakingStart", (userId: string) => {
       this.log.debug(`[${guildId}] Speaking started: ${userId}`);
+      state.playback.handleSpeakingStart(userId);
       transcriber.handleSpeakingStart(userId);
     });
 
@@ -261,8 +269,9 @@ export class VoiceOrchestrator {
   // ── Pipeline ─────────────────────────────────────────────────────────────
 
   /**
-   * Handle a transcription result — inject into OpenClaw session pipeline
-   * and play back the agent's response via TTS.
+   * Handle a transcription result — play filler immediately, inject into
+   * OpenClaw session pipeline, then stream the agent's response sentence-by-
+   * sentence via TTS.
    */
   private async handleTranscription(guildId: string, userId: string, text: string): Promise<void> {
     const state = this.guilds.get(guildId);
@@ -280,18 +289,26 @@ export class VoiceOrchestrator {
       return;
     }
 
-    // Start filler playback immediately while the LLM pipeline runs.
     const connection = state.manager.getConnection(guildId);
+    if (!connection) {
+      this.log.warn(`[${guildId}] No voice connection for response`);
+      return;
+    }
+
+    // ── IMMEDIATE: Play filler phrase while LLM runs ─────────────────────
+
     const fillerClip = state.fillers.selectFiller(text);
-    if (connection && fillerClip) {
+    if (fillerClip) {
+      this.log.debug(`[${guildId}] Playing filler clip`);
       void state.playback.playBuffer(fillerClip, connection).catch((err) => {
         this.log.debug(
-          `[${guildId}] Filler playback ended with error: ${err instanceof Error ? err.message : String(err)}`,
+          `[${guildId}] Filler playback ended: ${err instanceof Error ? err.message : String(err)}`,
         );
       });
     }
 
-    // Build inbound context for the session pipeline
+    // ── Build inbound context ────────────────────────────────────────────
+
     const channelId = state.channelId ?? "unknown";
     const fromLabel = `Discord Voice #${channelId}`;
     const envelopeOptions = resolveEnvelopeFormatOptions(this.cfg);
@@ -312,13 +329,10 @@ export class VoiceOrchestrator {
       accountId: this.accountId,
       peer: { kind: "channel", id: channelId },
     });
-    const voiceBodyForAgent =
-      "[Voice channel — respond conversationally in 1-3 sentences. No emojis, no markdown, no code blocks, no URLs. Speak naturally.]\n\n" +
-      `User said: ${text}`;
 
     const ctx: MsgContext = {
       Body: combinedBody,
-      BodyForAgent: voiceBodyForAgent,
+      BodyForAgent: `${VOICE_SYSTEM_HINT}\n\nUser said: ${text}`,
       RawBody: text,
       CommandBody: text,
       From: `discord:voice:${userId}`,
@@ -339,13 +353,58 @@ export class VoiceOrchestrator {
 
     const finalized = finalizeInboundContext(ctx);
 
-    // Collect agent reply text for TTS
-    const replyTexts: string[] = [];
+    // ── Sentence-level streaming: TTS each sentence as it arrives ────────
+
+    let enqueueChain = Promise.resolve();
+    const streamingTasks: Promise<void>[] = [];
+    let firstSentence = true;
+
+    const streamer = new SentenceStreamer((sentence) => {
+      // Clean the sentence for voice before TTS
+      const cleaned = cleanForVoice(sentence);
+      if (!cleaned) {
+        return;
+      }
+
+      const ttsTask: Promise<void> = state.playback
+        .generateTtsBuffer(cleaned)
+        .then((audioBuffer) => {
+          if (!audioBuffer) {
+            return;
+          }
+
+          // Stop filler playback before the first real sentence
+          if (firstSentence) {
+            firstSentence = false;
+            state.playback.clearQueue();
+          }
+
+          enqueueChain = enqueueChain
+            .then(() => state.playback.queueBuffer(audioBuffer, connection))
+            .catch((err) => {
+              this.log.error(
+                `[${guildId}] Failed to queue sentence audio: ${
+                  err instanceof Error ? err.message : String(err)
+                }`,
+              );
+            });
+          return enqueueChain;
+        })
+        .catch((err) => {
+          this.log.error(
+            `[${guildId}] Sentence TTS generation failed: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
+        });
+
+      streamingTasks.push(ttsTask);
+    });
 
     const dispatcher = createReplyDispatcher({
       deliver: async (payload: ReplyPayload) => {
         if (payload.text?.trim()) {
-          replyTexts.push(payload.text.trim());
+          streamer.push(payload.text);
         }
       },
       onError: (err, info) => {
@@ -367,44 +426,12 @@ export class VoiceOrchestrator {
       return;
     }
 
-    state.playback.stop();
+    // Flush any remaining buffered text as the final sentence
+    streamer.flush();
 
-    // Play back the agent response via TTS
-    if (replyTexts.length > 0) {
-      const fullResponse = replyTexts.join(" ");
-      const cleanedResponse = cleanForVoice(fullResponse);
-      if (!cleanedResponse) {
-        this.log.debug(`[${guildId}] Agent response was empty after voice cleanup, skipping TTS`);
-        return;
-      }
-      this.log.info(`[${guildId}] Agent response for TTS: "${cleanedResponse.slice(0, 100)}..."`);
-      await this.playResponse(guildId, cleanedResponse);
-    }
-  }
-
-  /**
-   * Play an agent response through the voice channel via TTS.
-   */
-  private async playResponse(guildId: string, text: string): Promise<void> {
-    const state = this.guilds.get(guildId);
-    if (!state) {
-      return;
-    }
-
-    const connection = state.manager.getConnection(guildId);
-    if (!connection) {
-      this.log.warn(`[${guildId}] No voice connection for TTS playback`);
-      return;
-    }
-
-    try {
-      await state.playback.play(text, connection);
-      this.log.debug(`[${guildId}] TTS playback complete`);
-    } catch (err) {
-      this.log.error(
-        `[${guildId}] TTS playback failed: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
+    // Wait for all TTS generation + queued playback to finish
+    await Promise.allSettled(streamingTasks);
+    await enqueueChain.catch(() => undefined);
   }
 
   // ── Accessors ────────────────────────────────────────────────────────────
