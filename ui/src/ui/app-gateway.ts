@@ -2,9 +2,11 @@ import { CHAT_SESSIONS_ACTIVE_MINUTES, flushChatQueueForEvent } from "./app-chat
 import type { EventLogEntry } from "./app-events.ts";
 import {
   applySettings,
+  cleanAutoPairingUrl,
   loadCron,
   refreshActiveTab,
   setLastActiveSessionKey,
+  setTab,
 } from "./app-settings.ts";
 import { handleAgentEvent, resetToolStream, type AgentEventPayload } from "./app-tool-stream.ts";
 import type { OpenClawApp } from "./app.ts";
@@ -54,6 +56,9 @@ type GatewayHost = {
   refreshSessionsAfterChat: Set<string>;
   execApprovalQueue: ExecApprovalRequest[];
   execApprovalError: string | null;
+  // Auto-pairing state
+  autoPairingActive: boolean;
+  autoPairingError: string | null;
 };
 
 type SessionDefaultsSnapshot = {
@@ -137,6 +142,17 @@ export function connectGateway(host: GatewayHost) {
       host.lastError = null;
       host.hello = hello;
       applySnapshot(host, hello);
+
+      // Handle auto-pairing success
+      if (host.autoPairingActive) {
+        host.autoPairingActive = false;
+        host.autoPairingError = null;
+        // Clean token from URL after successful pairing
+        cleanAutoPairingUrl();
+        // Navigate to chat tab
+        setTab(host as unknown as Parameters<typeof setTab>[0], "chat");
+      }
+
       // Reset orphaned chat run state from before disconnect.
       // Any in-flight run's final event was lost during the disconnect window.
       host.chatRunId = null;
@@ -156,7 +172,19 @@ export function connectGateway(host: GatewayHost) {
       host.connected = false;
       // Code 1012 = Service Restart (expected during config saves, don't show as error)
       if (code !== 1012) {
-        host.lastError = `disconnected (${code}): ${reason || "no reason"}`;
+        const errorMsg = `disconnected (${code}): ${reason || "no reason"}`;
+        host.lastError = errorMsg;
+
+        // Handle auto-pairing failure
+        if (host.autoPairingActive) {
+          host.autoPairingActive = false;
+          // Provide a user-friendly error message for pairing failure
+          const isAuthError =
+            code === 4008 || reason?.includes("connect failed") || reason?.includes("auth");
+          host.autoPairingError = isAuthError
+            ? "Pairing failed: Invalid or expired token. Please try again with a valid pairing link."
+            : `Pairing failed: ${reason || "Connection error"}. Please try manual pairing.`;
+        }
       }
     },
     onEvent: (evt) => {

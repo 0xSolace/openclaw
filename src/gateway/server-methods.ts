@@ -13,6 +13,7 @@ import { healthHandlers } from "./server-methods/health.js";
 import { logsHandlers } from "./server-methods/logs.js";
 import { modelsHandlers } from "./server-methods/models.js";
 import { nodeHandlers } from "./server-methods/nodes.js";
+import { pairingTokenHandlers } from "./server-methods/pairing-token.js";
 import { sendHandlers } from "./server-methods/send.js";
 import { sessionsHandlers } from "./server-methods/sessions.js";
 import { skillsHandlers } from "./server-methods/skills.js";
@@ -50,6 +51,8 @@ const PAIRING_METHODS = new Set([
   "device.token.rotate",
   "device.token.revoke",
   "node.rename",
+  "pairing.token.create",
+  "pairing.token.status",
 ]);
 const ADMIN_METHOD_PREFIXES = ["exec.approvals."];
 const READ_METHODS = new Set([
@@ -194,6 +197,7 @@ export const coreGatewayHandlers: GatewayRequestHandlers = {
   ...agentHandlers,
   ...agentsHandlers,
   ...browserHandlers,
+  ...pairingTokenHandlers,
 };
 
 export async function handleGatewayRequest(

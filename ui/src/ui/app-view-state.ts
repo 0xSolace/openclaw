@@ -46,6 +46,9 @@ export type AppViewState = {
   themeResolved: "light" | "dark";
   hello: GatewayHelloOk | null;
   lastError: string | null;
+  // Auto-pairing state
+  autoPairingActive: boolean;
+  autoPairingError: string | null;
   eventLog: EventLogEntry[];
   assistantName: string;
   assistantAvatar: string | null;

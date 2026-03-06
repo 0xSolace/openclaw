@@ -81,6 +81,59 @@ export function setLastActiveSessionKey(host: SettingsHost, next: string) {
   applySettings(host, { ...host.settings, lastActiveSessionKey: trimmed });
 }
 
+export type AutoPairingResult = {
+  detected: boolean;
+  token: string | null;
+};
+
+/**
+ * Check if URL contains a pairing token, apply settings, and return pairing info.
+ * Does NOT clean the URL - that happens after successful pairing.
+ */
+export function detectAutoPairingToken(): AutoPairingResult {
+  if (!window.location.search && !window.location.hash) {
+    return { detected: false, token: null };
+  }
+  const url = new URL(window.location.href);
+  const params = new URLSearchParams(url.search);
+  const hashParams = new URLSearchParams(url.hash.startsWith("#") ? url.hash.slice(1) : url.hash);
+
+  const tokenRaw = params.get("token") ?? hashParams.get("token");
+  if (tokenRaw != null) {
+    const token = tokenRaw.trim();
+    if (token) {
+      return { detected: true, token };
+    }
+  }
+  return { detected: false, token: null };
+}
+
+/**
+ * Clean auto-pairing token from URL after successful pairing.
+ */
+export function cleanAutoPairingUrl() {
+  const url = new URL(window.location.href);
+  const params = new URLSearchParams(url.search);
+  const hashParams = new URLSearchParams(url.hash.startsWith("#") ? url.hash.slice(1) : url.hash);
+
+  let shouldClean = false;
+  if (params.has("token")) {
+    params.delete("token");
+    shouldClean = true;
+  }
+  if (hashParams.has("token")) {
+    hashParams.delete("token");
+    shouldClean = true;
+  }
+
+  if (shouldClean) {
+    url.search = params.toString();
+    const nextHash = hashParams.toString();
+    url.hash = nextHash ? `#${nextHash}` : "";
+    window.history.replaceState({}, "", url.toString());
+  }
+}
+
 export function applySettingsFromUrl(host: SettingsHost) {
   if (!window.location.search && !window.location.hash) {
     return;
@@ -100,9 +153,8 @@ export function applySettingsFromUrl(host: SettingsHost) {
     if (token && token !== host.settings.token) {
       applySettings(host, { ...host.settings, token });
     }
-    params.delete("token");
-    hashParams.delete("token");
-    shouldCleanUrl = true;
+    // Don't clean token from URL here - auto-pairing handles it on success
+    // For non-auto-pairing flows, the token stays but is applied to settings
   }
 
   if (passwordRaw != null) {

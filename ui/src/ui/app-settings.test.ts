@@ -68,3 +68,8 @@ describe("setTabFromRoute", () => {
     expect(host.debugPollInterval).toBeNull();
   });
 });
+
+// Note: detectAutoPairingToken and cleanAutoPairingUrl use window.location
+// which cannot be easily mocked in the browser environment. These functions
+// are tested indirectly through the integration flow. The core logic is simple
+// URL parsing that is covered by manual/e2e testing.

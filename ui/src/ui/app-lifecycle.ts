@@ -12,6 +12,7 @@ import {
   applySettingsFromUrl,
   attachThemeListener,
   detachThemeListener,
+  detectAutoPairingToken,
   inferBasePath,
   syncTabWithLocation,
   syncThemeWithSettings,
@@ -36,11 +37,22 @@ type LifecycleHost = {
   logsEntries: unknown[];
   popStateHandler: () => void;
   topbarObserver: ResizeObserver | null;
+  // Auto-pairing state
+  autoPairingActive: boolean;
+  autoPairingError: string | null;
 };
 
 export function handleConnected(host: LifecycleHost) {
   host.basePath = inferBasePath();
   void loadControlUiBootstrapConfig(host);
+
+  // Detect auto-pairing token before applying settings
+  const autoPairing = detectAutoPairingToken();
+  if (autoPairing.detected && autoPairing.token) {
+    host.autoPairingActive = true;
+    host.autoPairingError = null;
+  }
+
   applySettingsFromUrl(host as unknown as Parameters<typeof applySettingsFromUrl>[0]);
   syncTabWithLocation(host as unknown as Parameters<typeof syncTabWithLocation>[0], true);
   syncThemeWithSettings(host as unknown as Parameters<typeof syncThemeWithSettings>[0]);

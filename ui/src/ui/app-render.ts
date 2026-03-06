@@ -107,6 +107,73 @@ export function renderApp(state: AppViewState) {
     state.agentsList?.agents?.[0]?.id ??
     null;
 
+  // Auto-pairing loading overlay
+  if (state.autoPairingActive) {
+    return html`
+      <div class="auto-pairing-overlay">
+        <div class="auto-pairing-content">
+          <div class="auto-pairing-logo">
+            <img src=${basePath ? `${basePath}/favicon.svg` : "/favicon.svg"} alt="OpenClaw" />
+          </div>
+          <div class="auto-pairing-title">OpenClaw</div>
+          <div class="auto-pairing-spinner">${icons.loader}</div>
+          <div class="auto-pairing-message">Pairing with gateway...</div>
+        </div>
+      </div>
+    `;
+  }
+
+  // Auto-pairing error with manual pairing fallback
+  if (state.autoPairingError) {
+    return html`
+      <div class="auto-pairing-overlay auto-pairing-overlay--error">
+        <div class="auto-pairing-content">
+          <div class="auto-pairing-logo">
+            <img src=${basePath ? `${basePath}/favicon.svg` : "/favicon.svg"} alt="OpenClaw" />
+          </div>
+          <div class="auto-pairing-title">OpenClaw</div>
+          <div class="auto-pairing-error">${state.autoPairingError}</div>
+          <div class="auto-pairing-form">
+            <div class="auto-pairing-field">
+              <label for="auto-pairing-gateway">${t("overview.access.wsUrl")}</label>
+              <input
+                id="auto-pairing-gateway"
+                type="text"
+                .value=${state.settings.gatewayUrl}
+                @input=${(e: Event) => {
+                  const input = e.target as HTMLInputElement;
+                  state.applySettings({ ...state.settings, gatewayUrl: input.value });
+                }}
+              />
+            </div>
+            <div class="auto-pairing-field">
+              <label for="auto-pairing-token">${t("overview.access.token")}</label>
+              <input
+                id="auto-pairing-token"
+                type="password"
+                .value=${state.settings.token}
+                @input=${(e: Event) => {
+                  const input = e.target as HTMLInputElement;
+                  state.applySettings({ ...state.settings, token: input.value });
+                }}
+              />
+            </div>
+            <button
+              class="btn btn--primary"
+              @click=${() => {
+                // Clear the error and try connecting
+                (state as unknown as { autoPairingError: string | null }).autoPairingError = null;
+                state.connect();
+              }}
+            >
+              ${t("common.connect")}
+            </button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   return html`
     <div class="shell ${isChat ? "shell--chat" : ""} ${chatFocus ? "shell--chat-focus" : ""} ${state.settings.navCollapsed ? "shell--nav-collapsed" : ""} ${state.onboarding ? "shell--onboarding" : ""}">
       <header class="topbar">
